@@ -104,7 +104,7 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
 
     @property
     def device_info(self):
-        return {"identifiers": {(DOMAIN, self.entry.data["host"])}, "name": self.entry.data.get("name", "ADB FullTV"), "manufacturer": "TCL / Google TV"}
+        return self.client.device_info(self.entry)
 
     async def async_added_to_hass(self):
         self._unsub = self.client.add_listener(self._on_client_update)
