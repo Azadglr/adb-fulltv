@@ -10,6 +10,9 @@ from typing import Any, Callable, Optional
 
 from androidtvremote2 import AndroidTVRemote
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from PIL import Image
+from io import BytesIO
 
 from .adb_lite import ADBLite
 from .const import DOMAIN
@@ -68,6 +71,10 @@ class ADBFullTVClient:
         self._screenshot: bytes | None = None
         self._screenshot_at = 0.0
         self._adb_failures = 0
+        self._capture_lock = asyncio.Lock()
+        self._power_lock = asyncio.Lock()
+        self.screenshot_timestamp: datetime | None = None
+        self.screenshot_error: str | None = None
 
         self._listeners: set[Listener] = set()
         self._callbacks_registered = False
@@ -344,17 +351,38 @@ class ADBFullTVClient:
         ):
             self._notify()
 
+    @staticmethod
+    def _validate_png(data: bytes) -> bool:
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False
+        try:
+            with Image.open(BytesIO(data)) as image:
+                image.verify()
+            return True
+        except (OSError, ValueError, SyntaxError):
+            return False
+
     async def get_screenshot(self, max_age: float = 5.0) -> bytes | None:
-        now = asyncio.get_running_loop().time()
-        if self._screenshot and now - self._screenshot_at < max_age:
-            return self._screenshot
-        if self._adb is None:
-            self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
-        image = await self._adb.screenshot()
-        if image and image.startswith(b"\x89PNG"):
-            self._screenshot = image
-            self._screenshot_at = now
-        return self._screenshot
+        async with self._capture_lock:
+            if self.get_is_on_cached() is False:
+                self._screenshot = None
+                self.screenshot_error = "screen_off"
+                return None
+            now = asyncio.get_running_loop().time()
+            if self._screenshot and now - self._screenshot_at < max_age:
+                return self._screenshot
+            if self._adb is None:
+                self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
+            image = await self._adb.screenshot()
+            if image and await self.hass.async_add_executor_job(self._validate_png, image):
+                self._screenshot = image
+                self._screenshot_at = asyncio.get_running_loop().time()
+                self.screenshot_timestamp = datetime.now(timezone.utc)
+                self.screenshot_error = None
+                return image
+            self._screenshot = None
+            self.screenshot_error = "capture_failed_or_invalid_png"
+            return None
 
     async def play_media(self, media_id: str):
         """Open a YouTube/video URL or Android package on the TV."""
@@ -416,21 +444,32 @@ class ADBFullTVClient:
     async def send_key(self, key: str, direction: str = "SHORT"):
         await _maybe_await(self.remote.send_key_command(key, direction))
 
+    async def _set_power(self, on: bool):
+        async with self._power_lock:
+            if self.get_is_on_cached() is on:
+                return
+            if self._adb is None:
+                self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
+            key = "WAKEUP" if on else "SLEEP"
+            result = await self._adb.shell("input keyevent " + ("224" if on else "223"))
+            if result is None:
+                await self.send_key(key)
+            self._adb_is_on = None
+
     async def power_on(self):
-        self._adb_is_on = None
-        await self.send_key("POWER")
+        await self._set_power(True)
 
     async def power_off(self):
-        """Power off through ADB first; some TCL Remote v2 builds ignore POWER."""
-        if self._adb is None:
-            self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
-        result = await self._adb.shell("input keyevent 26")
-        if result is not None:
-            self.is_on = False
-            self._adb_is_on = False
-            self._notify()
-            return
-        await self.send_key("POWER")
+        await self._set_power(False)
+
+    async def set_muted(self, muted: bool):
+        async with self._volume_lock:
+            current = (self.volume_info or {}).get("muted")
+            if current is None:
+                raise HomeAssistantError("TV mute state is unknown")
+            if bool(current) != bool(muted):
+                await self.send_key("VOLUME_MUTE")
+
     async def up(self): await self.send_key("DPAD_UP")
     async def down(self): await self.send_key("DPAD_DOWN")
     async def left(self): await self.send_key("DPAD_LEFT")
@@ -481,7 +520,7 @@ class ADBFullTVClient:
         if target == cur:
             return
         key = "VOLUME_UP" if target > cur else "VOLUME_DOWN"
-        max_steps = min(120, abs(target - cur) + 10)
+        max_steps = min(120, abs(target - cur))
         deadline = asyncio.get_event_loop().time() + 2.0
         for _ in range(max_steps):
             if asyncio.get_event_loop().time() > deadline:
