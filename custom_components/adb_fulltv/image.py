@@ -26,11 +26,7 @@ class ADBFullTVScreen(ImageEntity):
 
     @property
     def device_info(self):
-        return {
-            "identifiers": {(DOMAIN, self.entry.data["host"])},
-            "name": self.entry.data.get("name", "ADB FullTV"),
-            "manufacturer": "TCL / Google TV",
-        }
+        return self.client.device_info(self.entry)
 
     async def async_image(self) -> bytes | None:
         image = await self.client.get_screenshot()
