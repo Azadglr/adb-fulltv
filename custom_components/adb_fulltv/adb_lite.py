@@ -65,12 +65,14 @@ class ADBLite:
         try:
             self._signer = await asyncio.to_thread(self._ensure_keys)
             self._dev = self._new_device()
-            await self._dev.connect(rsa_keys=[self._signer], auth_timeout_s=2.0)
+            connected = await self._dev.connect(rsa_keys=[self._signer], auth_timeout_s=2.0)
+            if connected is False:
+                raise ConnectionError("ADB authentication or connection failed")
             self.last_error = None
             return True
         except Exception as err:
             self.last_error = str(err)
-            self._dev = None
+            await self.disconnect()
             _LOGGER.debug("ADB connect failed for %s:%s: %s", self.host, self.port, err)
             return False
 
