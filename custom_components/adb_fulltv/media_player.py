@@ -5,7 +5,7 @@ import voluptuous as vol
 
 from homeassistant.components.media_player import MediaPlayerEntity
 from homeassistant.components.media_player.const import MediaPlayerEntityFeature
-from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNKNOWN
 from homeassistant.helpers import entity_platform
 
 from .const import DOMAIN
@@ -118,7 +118,10 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
         self.async_write_ha_state()
 
     def _apply_from_client(self):
-        if not self.client.get_is_on_cached():
+        power = self.client.get_is_on_cached()
+        if power is None:
+            self._state = STATE_UNKNOWN
+        elif power is False:
             self._state = STATE_OFF
         elif self.client.media_state in ("playing", "paused", "idle"):
             self._state = self.client.media_state
@@ -129,7 +132,17 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
         # Always expose installed/common apps even when Android TV Remote v2
         # does not report its hardware-input list.  This makes HA's "Source"
         # button functional and keeps raw package identifiers out of the UI.
-        app_sources = {label: package for package, label in _app_names(self.client.hass.config.language).items()}
+        installed = getattr(self.client, "installed_apps", None)
+        known = _app_names(self.client.hass.config.language)
+        app_sources = {label: package for package, label in known.items() if installed is None or package in installed}
+        if installed is not None:
+            for package in sorted(installed):
+                if package not in known:
+                    label = _friendly_app_name(package, self.client.hass.config.language) or package
+                    if label in app_sources:
+                        label = f"{label} ({package})"
+                    app_sources[label] = package
+        self._app_sources = app_sources
         self._sources = list(dict.fromkeys([*app_sources, *inputs]))
         self._source = _friendly_app_name(self._app, self.client.hass.config.language) or self.client.get_current_source_cached()
         if self._state == STATE_OFF:
@@ -148,6 +161,8 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
             if cur is not None and vmax not in (None, 0):
                 self._volume_level = float(cur) / float(vmax)
 
+    @property
+    def available(self): return self.client.available is True
     @property
     def state(self): return self._state
     @property
@@ -208,7 +223,7 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
 
     async def async_select_source(self, source):
         try:
-            package = {label: package for package, label in _app_names(self.client.hass.config.language).items()}.get(source)
+            package = getattr(self, "_app_sources", {}).get(source)
             if package:
                 await self.client.launch_app(package)
                 self._source = source
