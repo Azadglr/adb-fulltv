@@ -391,6 +391,18 @@ class ADBFullTVClient:
         ):
             self._notify()
 
+    def device_info(self, entry):
+        """Stable device identifier with discovered information when available."""
+        name = entry.data.get("name", "ADB FullTV")
+        if name == "ADB FullTV" and self.manufacturer:
+            name = "TCL" if self.manufacturer.lower() == "tcl" else self.manufacturer
+        info = {"identifiers": {(DOMAIN, entry.data["host"])}, "name": name}
+        for field in ("manufacturer", "model", "sw_version"):
+            value = getattr(self, field, None)
+            if value:
+                info[field] = value
+        return info
+
     async def _refresh_device_identity(self):
         """Discover brand/model and launchable apps; keep existing entity identifiers."""
         if self._adb is None:
@@ -430,6 +442,10 @@ class ADBFullTVClient:
             if self.client_name == "ADB FullTV":
                 updates["name"] = self.manufacturer.upper() if self.manufacturer.lower() == "tcl" else self.manufacturer
         registry.async_update_device(device.id, **updates)
+        if self.client_name == "ADB FullTV":
+            for entry in self.hass.config_entries.async_entries(DOMAIN):
+                if entry.data.get("host") == self.host and entry.title == "ADB FullTV":
+                    self.hass.config_entries.async_update_entry(entry, title=updates.get("name", self.manufacturer))
         self._identity_loaded = True
         self._notify()
 
