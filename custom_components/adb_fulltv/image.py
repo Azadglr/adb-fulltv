@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from homeassistant.components.image import ImageEntity
-from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .entity_names import entity_name
@@ -36,5 +35,5 @@ class ADBFullTVScreen(ImageEntity):
     async def async_image(self) -> bytes | None:
         image = await self.client.get_screenshot()
         if image:
-            self._attr_image_last_updated = dt_util.utcnow()
+            self._attr_image_last_updated = self.client.screenshot_timestamp
         return image
