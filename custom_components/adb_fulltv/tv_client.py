@@ -51,6 +51,13 @@ class ADBFullTVClient:
         self.remote = AndroidTVRemote(self.client_name, self.certfile, self.keyfile, self.host)
 
         self.available: bool | None = None
+        self.remote_available = False
+        self.adb_available = False
+        self._identity_loaded = False
+        self.manufacturer: str | None = None
+        self.model: str | None = None
+        self.sw_version: str | None = None
+        self.installed_apps: set[str] | None = None
         self.is_on: bool | None = None
         self._adb_is_on: bool | None = None
         self.current_app: str | None = None
@@ -118,20 +125,41 @@ class ADBFullTVClient:
                     self._adb.refresh_volume_range(stream=self._ADB_STREAM)
                 )
 
-            if hasattr(self.remote, "async_generate_cert_if_missing"):
-                await _maybe_await(self.remote.async_generate_cert_if_missing())
-            await _maybe_await(self.remote.async_connect())
             if not self._callbacks_registered:
                 self._register_callbacks()
                 self._callbacks_registered = True
-            if hasattr(self.remote, "keep_reconnecting"):
-                if self._remote_reconnect_task is None or self._remote_reconnect_task.done():
-                    self._remote_reconnect_task = self.hass.async_create_background_task(
-                        _maybe_await(self.remote.keep_reconnecting()),
-                        "adb_fulltv_remote_reconnect",
-                        eager_start=True,
-                    )
-            await self.refresh_inputs()
+            if self._remote_reconnect_task is None or self._remote_reconnect_task.done():
+                self._remote_reconnect_task = self.hass.async_create_background_task(
+                    self._remote_connect_loop(), "adb_fulltv_remote_reconnect",
+                    eager_start=True,
+                )
+
+    async def _remote_connect_loop(self):
+        """Retry initial failures before enabling the library's reconnect loop."""
+        delay = 5
+        while True:
+            try:
+                if hasattr(self.remote, "async_generate_cert_if_missing"):
+                    await _maybe_await(self.remote.async_generate_cert_if_missing())
+                await asyncio.wait_for(_maybe_await(self.remote.async_connect()), timeout=15)
+                self.is_on = getattr(self.remote, "is_on", None)
+                self.current_app = getattr(self.remote, "current_app", None)
+                self.volume_info = getattr(self.remote, "volume_info", None)
+                self._on_available(True)
+                if hasattr(self.remote, "keep_reconnecting"):
+                    await _maybe_await(self.remote.keep_reconnecting())
+                await self.refresh_inputs()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._on_available(False)
+                try:
+                    await _maybe_await(self.remote.disconnect())
+                except Exception:
+                    _LOGGER.debug("Remote disconnect after connection failure", exc_info=True)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
 
     async def disconnect(self):
         if self._telemetry_task:
@@ -164,7 +192,10 @@ class ADBFullTVClient:
             self.remote.add_volume_info_updated_callback(self._on_volume_info)
 
     def _on_available(self, value: bool):
-        self.available = value
+        self.remote_available = value
+        self.available = self.remote_available or self.adb_available
+        if not value:
+            self.is_on = None
         self._notify()
 
     def _on_is_on(self, value: bool):
@@ -198,7 +229,7 @@ class ADBFullTVClient:
                 raise
             except Exception:
                 _LOGGER.debug("ADB media refresh failed", exc_info=True)
-            await asyncio.sleep(5)
+            await asyncio.sleep(30 if self.get_is_on_cached() is False else (15 if not self.adb_available else 5))
 
     @staticmethod
     def _metadata_value(text: str, key: str) -> str | None:
@@ -229,6 +260,7 @@ class ADBFullTVClient:
             )
         if screen_on is not None:
             self._adb_is_on = screen_on
+            self.adb_available = True
             self.available = True
 
         if screen_on is False:
@@ -261,7 +293,9 @@ class ADBFullTVClient:
         if dump is None:
             self._adb_failures += 1
             if self._adb_failures >= 3:
-                self.available = False
+                self.adb_available = False
+                self._adb_is_on = None
+                self.available = self.remote_available
             if (
                 previous_is_on != self.get_is_on_cached()
                 or previous_available != self.available
@@ -269,7 +303,10 @@ class ADBFullTVClient:
                 self._notify()
             return
         self._adb_failures = 0
+        self.adb_available = True
         self.available = True
+        if not self._identity_loaded:
+            await self._refresh_device_identity()
 
         focus = await self._adb.shell(
             "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"
@@ -350,6 +387,48 @@ class ADBFullTVClient:
             or previous_available != self.available
         ):
             self._notify()
+
+    async def _refresh_device_identity(self):
+        """Discover brand/model and launchable apps; keep existing entity identifiers."""
+        if self._adb is None:
+            return
+        from homeassistant.helpers import device_registry as dr
+
+        info = getattr(self.remote, "device_info", None) or {}
+        if not isinstance(info, dict):
+            info = {}
+        props = {}
+        for field, prop in (("manufacturer", "ro.product.manufacturer"),
+                            ("model", "ro.product.model"),
+                            ("sw_version", "ro.build.version.release")):
+            value = info.get(field) or await self._adb.shell("getprop " + prop)
+            if value and isinstance(value, str):
+                value = value.strip()
+                if value and len(value) <= 100 and "\n" not in value:
+                    props[field] = value
+        self.manufacturer = props.get("manufacturer")
+        self.model = props.get("model")
+        self.sw_version = props.get("sw_version")
+        apps = await self._adb.shell(
+            "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER"
+        )
+        if apps:
+            found = set(re.findall(r"(?m)^([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+\s*$", apps))
+            if found:
+                self.installed_apps = found
+        if not self.manufacturer:
+            return
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_device(identifiers={(DOMAIN, self.host)})
+        if not device:
+            return
+        updates = dict(props)
+        if device.name in (None, "ADB FullTV", self.client_name) and not device.name_by_user:
+            if self.client_name == "ADB FullTV":
+                updates["name"] = self.manufacturer.upper() if self.manufacturer.lower() == "tcl" else self.manufacturer
+        registry.async_update_device(device.id, **updates)
+        self._identity_loaded = True
+        self._notify()
 
     @staticmethod
     def _validate_png(data: bytes) -> bool:
