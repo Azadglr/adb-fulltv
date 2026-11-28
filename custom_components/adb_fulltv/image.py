@@ -28,8 +28,18 @@ class ADBFullTVScreen(ImageEntity):
     def device_info(self):
         return self.client.device_info(self.entry)
 
+    @property
+    def extra_state_attributes(self):
+        return {
+            "capture_error": self.client.screenshot_error,
+            "adb_connected": self.client.adb_available,
+        }
+
     async def async_image(self) -> bytes | None:
         image = await self.client.get_screenshot()
-        if image:
-            self._attr_image_last_updated = self.client.screenshot_timestamp
+        timestamp = self.client.screenshot_timestamp if image else None
+        if self._attr_image_last_updated != timestamp:
+            self._attr_image_last_updated = timestamp
+        if self.hass is not None and self.entity_id:
+            self.async_write_ha_state()
         return image
