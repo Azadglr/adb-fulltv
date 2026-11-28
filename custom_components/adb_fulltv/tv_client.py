@@ -480,6 +480,9 @@ class ADBFullTVClient:
                 return image
             self._screenshot = None
             self.screenshot_error = "capture_failed_or_invalid_png"
+            detail = getattr(self._adb, "last_error", None)
+            if detail:
+                self.screenshot_error += ": " + str(detail)[:200]
             return None
 
     async def play_media(self, media_id: str):
