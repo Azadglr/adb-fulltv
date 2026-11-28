@@ -186,13 +186,9 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
 
     async def async_turn_on(self):
         await self.client.power_on()
-        self._state = STATE_ON
-        self.async_write_ha_state()
 
     async def async_turn_off(self):
         await self.client.power_off()
-        self._state = STATE_OFF
-        self.async_write_ha_state()
 
     async def async_media_play(self): await self.client.play()
     async def async_media_pause(self): await self.client.pause()
@@ -205,8 +201,7 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
     async def async_volume_down(self): await self.client.volume_down()
 
     async def async_mute_volume(self, mute):
-        if mute:
-            await self.client.mute()
+        await self.client.set_muted(mute)
 
     async def async_set_volume_level(self, volume):
         await self.client.set_volume_level(volume)
