@@ -1,0 +1,54 @@
+name: Publish v0.1.3 test release
+on:
+  push:
+    branches: [development/unified-tv-20261128]
+    paths: ['.github/workflows/publish-v013.yml']
+permissions:
+  contents: read
+concurrency:
+  group: adb-fulltv-v013
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '2b87a577eafd1fb45aaa58356aca6855a161390b'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m compileall -q custom_components/adb_fulltv tests
+      - run: python -m unittest discover -s tests -p test_unified_reliability.py -v
+      - uses: home-assistant/actions/hassfest@master
+      - uses: hacs/action@main
+        with:
+          category: integration
+  publish:
+    needs: verify
+    if: github.repository == 'Azadglr/adb-fulltv'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Azadglr/adb-fulltv
+      TARGET_SHA: '2b87a577eafd1fb45aaa58356aca6855a161390b'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '2b87a577eafd1fb45aaa58356aca6855a161390b'
+          persist-credentials: false
+      - name: Validate and publish prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c 'import json; assert json.load(open("custom_components/adb_fulltv/manifest.json"))["version"] == "0.1.3"'
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          if gh release view v0.1.3 >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace it."
+            exit 1
+          fi
+          gh release create v0.1.3 --target "$TARGET_SHA" --prerelease --title "v0.1.3 — TCL test release" --notes "Pre-release for real-device testing. Adds an alternate ADB screen capture path, image state updates, and screen_test diagnostics to v0.1.2. Keep existing TV integrations until physical testing is complete. Back up Home Assistant before installation."
+          gh release view v0.1.3 --json tagName,isPrerelease,url
