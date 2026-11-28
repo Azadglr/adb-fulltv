@@ -14,7 +14,7 @@
     "notifications-android-tv>=0.1.5",
     "pychromecast>=14.1.1"
   ],
-  "version": "0.2.0",
+  "version": "0.1.2",
   "zeroconf": [
     "_androidtvremote2._tcp.local."
   ]
