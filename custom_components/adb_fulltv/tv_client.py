@@ -15,6 +15,7 @@ from PIL import Image
 from io import BytesIO
 
 from .adb_lite import ADBLite
+from .cast_transport import CastTransport
 from .const import DOMAIN
 from .power_state import parse_android_tv_power_state
 
@@ -88,6 +89,7 @@ class ADBFullTVClient:
         self._connect_lock = asyncio.Lock()
         self._volume_lock = asyncio.Lock()
 
+        self.cast = CastTransport(hass, host)
         self.use_adb_volume = use_adb_volume
         self._adb: Optional[ADBLite] = None
         self._adb_dir = Path(self.hass.config.path(".storage")) / DOMAIN / "adb"
@@ -162,6 +164,7 @@ class ADBFullTVClient:
                 delay = min(delay * 2, 60)
 
     async def disconnect(self):
+        await self.cast.close()
         if self._telemetry_task:
             self._telemetry_task.cancel()
             self._telemetry_task = None
