@@ -11,7 +11,8 @@
   "requirements": [
     "adb-shell[async]>=0.4.4",
     "androidtvremote2>=0.3.3",
-    "notifications-android-tv==1.2.2"
+    "notifications-android-tv==1.2.2",
+    "PyChromecast==14.1.0"
   ],
   "version": "0.2.0",
   "zeroconf": [
