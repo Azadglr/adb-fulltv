@@ -134,6 +134,27 @@ class ADBLite:
             if not await self._ensure_connected() or self._dev is None:
                 self.last_error = f"Screenshot exec-out: {direct_error}; reconnect failed: {self.last_error}"
                 return None
+            shell_error = "raw shell returned no PNG"
+            try:
+                raw = await self._dev.shell(
+                    "screencap -p", transport_timeout_s=5.0,
+                    read_timeout_s=5.0, timeout_s=8.0, decode=False,
+                )
+                # Some legacy ADB shell transports expand LF to CRLF.
+                # Only undo this if the PNG signature itself proves expansion.
+                if isinstance(raw, bytes):
+                    if raw.startswith(b"\x89PNG\r\r\n\x1a\r\n"):
+                        raw = raw.replace(b"\r\n", b"\n")
+                    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                        self.last_error = None
+                        return raw
+                    shell_error = f"raw shell: {len(raw)} bytes, no PNG header"
+            except Exception as err:
+                shell_error = type(err).__name__
+                await self.disconnect()
+            if not await self._ensure_connected() or self._dev is None:
+                self.last_error = f"Screenshot raw shell: {shell_error}; reconnect failed"
+                return None
             try:
                 result = await self._dev.shell(
                     "screencap -p | base64", transport_timeout_s=5.0,
@@ -143,13 +164,13 @@ class ADBLite:
                     raise ValueError("empty or non-binary base64 response")
                 image = base64.b64decode(b"".join(result.split()), validate=True)
                 if not image.startswith(b"\x89PNG\r\n\x1a\n"):
-                    raise ValueError("base64 response is not PNG")
+                    raise ValueError(f"base64 response is not PNG ({len(image)} decoded bytes)")
                 self.last_error = None
                 return image
             except (ValueError, binascii.Error) as err:
-                self.last_error = f"Screenshot exec-out: {direct_error}; base64: {err}"
+                self.last_error = f"Screenshot exec-out: {direct_error}; {shell_error}; base64: {err}"
             except Exception as err:
-                self.last_error = f"Screenshot exec-out: {direct_error}; base64: {type(err).__name__}"
+                self.last_error = f"Screenshot exec-out: {direct_error}; {shell_error}; base64: {type(err).__name__}"
                 await self.disconnect()
             _LOGGER.warning("TV screenshot failed: %s", self.last_error)
             return None
