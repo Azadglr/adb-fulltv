@@ -55,7 +55,13 @@ class ADBFullTVRemote(RemoteEntity):
             await self.client.power_off()
 
     async def async_toggle(self, **kwargs):
-        await self.client.power_on()
+        if self._is_on is None:
+            from homeassistant.exceptions import HomeAssistantError
+            raise HomeAssistantError("TV power state is unknown")
+        if self._is_on:
+            await self.client.power_off()
+        else:
+            await self.client.power_on()
 
     async def async_send_command(self, command, **kwargs):
         if not isinstance(command, list):
