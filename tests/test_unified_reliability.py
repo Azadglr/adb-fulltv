@@ -62,7 +62,7 @@ class TestReliability(IsolatedAsyncioTestCase):
         png = b"\x89PNG\r\n\x1a\n" + b"test"
         device = SimpleNamespace(
             exec_out=AsyncMock(return_value=b"unsupported"),
-            shell=AsyncMock(return_value=base64.b64encode(png)),
+            shell=AsyncMock(side_effect=[b"unsupported", base64.b64encode(png)]),
         )
         client = SimpleNamespace(
             _lock=asyncio.Lock(), _dev=device,
@@ -73,7 +73,8 @@ class TestReliability(IsolatedAsyncioTestCase):
             "base64": base64, "binascii": binascii, "_LOGGER": logging.getLogger(__name__),
         })
         self.assertEqual(await capture(client), png)
-        device.shell.assert_awaited_once()
+        self.assertEqual(device.shell.await_count, 2)
+        self.assertEqual(device.shell.await_args_list[0].args[0], "screencap -p")
         self.assertEqual(device.shell.await_args.args[0], "screencap -p | base64")
         self.assertIsNone(client.last_error)
 
@@ -95,3 +96,24 @@ class TestReliability(IsolatedAsyncioTestCase):
         })
         self.assertIsNone(await capture(client))
         self.assertIn("base64", client.last_error)
+
+
+    async def test_capture_repairs_only_proven_shell_newline_expansion(self):
+        import base64
+        import binascii
+        import logging
+        png = b"\x89PNG\r\n\x1a\n" + b"data\r\n"
+        device = SimpleNamespace(
+            exec_out=AsyncMock(return_value=b"unsupported"),
+            shell=AsyncMock(return_value=png.replace(b"\n", b"\r\n")),
+        )
+        client = SimpleNamespace(
+            _lock=asyncio.Lock(), _dev=device,
+            _ensure_connected=AsyncMock(return_value=True),
+            disconnect=AsyncMock(), last_error=None,
+        )
+        capture = method("adb_lite.py", "screenshot", {
+            "base64": base64, "binascii": binascii, "_LOGGER": logging.getLogger(__name__),
+        })
+        self.assertEqual(await capture(client), png)
+        device.shell.assert_awaited_once()
