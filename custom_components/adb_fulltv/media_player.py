@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
+from homeassistant.components import media_source
+from homeassistant.components.media_player import async_process_play_media_url
 import voluptuous as vol
 
 from homeassistant.components.media_player import MediaPlayerEntity
 from homeassistant.components.media_player.const import MediaPlayerEntityFeature
-from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNKNOWN
 from homeassistant.helpers import entity_platform
 
 from .const import DOMAIN
@@ -101,7 +104,7 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
 
     @property
     def device_info(self):
-        return {"identifiers": {(DOMAIN, self.entry.data["host"])}, "name": self.entry.data.get("name", "ADB FullTV"), "manufacturer": "TCL / Google TV"}
+        return self.client.device_info(self.entry)
 
     async def async_added_to_hass(self):
         self._unsub = self.client.add_listener(self._on_client_update)
@@ -118,7 +121,10 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
         self.async_write_ha_state()
 
     def _apply_from_client(self):
-        if not self.client.get_is_on_cached():
+        power = self.client.get_is_on_cached()
+        if power is None:
+            self._state = STATE_UNKNOWN
+        elif power is False:
             self._state = STATE_OFF
         elif self.client.media_state in ("playing", "paused", "idle"):
             self._state = self.client.media_state
@@ -129,7 +135,17 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
         # Always expose installed/common apps even when Android TV Remote v2
         # does not report its hardware-input list.  This makes HA's "Source"
         # button functional and keeps raw package identifiers out of the UI.
-        app_sources = {label: package for package, label in _app_names(self.client.hass.config.language).items()}
+        installed = getattr(self.client, "installed_apps", None)
+        known = _app_names(self.client.hass.config.language)
+        app_sources = {label: package for package, label in known.items() if installed is None or package in installed}
+        if installed is not None:
+            for package in sorted(installed):
+                if package not in known:
+                    label = _friendly_app_name(package, self.client.hass.config.language) or package
+                    if label in app_sources:
+                        label = f"{label} ({package})"
+                    app_sources[label] = package
+        self._app_sources = app_sources
         self._sources = list(dict.fromkeys([*app_sources, *inputs]))
         self._source = _friendly_app_name(self._app, self.client.hass.config.language) or self.client.get_current_source_cached()
         if self._state == STATE_OFF:
@@ -148,6 +164,8 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
             if cur is not None and vmax not in (None, 0):
                 self._volume_level = float(cur) / float(vmax)
 
+    @property
+    def available(self): return self.client.available is True
     @property
     def state(self): return self._state
     @property
@@ -186,13 +204,9 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
 
     async def async_turn_on(self):
         await self.client.power_on()
-        self._state = STATE_ON
-        self.async_write_ha_state()
 
     async def async_turn_off(self):
         await self.client.power_off()
-        self._state = STATE_OFF
-        self.async_write_ha_state()
 
     async def async_media_play(self): await self.client.play()
     async def async_media_pause(self): await self.client.pause()
@@ -200,20 +214,31 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
     async def async_media_next_track(self): await self.client.next_track()
     async def async_media_previous_track(self): await self.client.previous_track()
     async def async_play_media(self, media_type, media_id, **kwargs):
+        if media_source.is_media_source_id(media_id):
+            resolved = await media_source.async_resolve_media(self.hass, media_id, self.entity_id)
+            url = async_process_play_media_url(self.hass, resolved.url)
+            await self.client.cast.play(url, resolved.mime_type)
+            return
+        mime = str(media_type)
+        if media_id.startswith(("http://", "https://")):
+            if "/" not in mime:
+                mime = mimetypes.guess_type(media_id.split("?", 1)[0])[0] or ""
+            if mime.startswith(("video/", "audio/", "image/", "application/")):
+                await self.client.cast.play(media_id, mime)
+                return
         await self.client.play_media(media_id)
     async def async_volume_up(self): await self.client.volume_up()
     async def async_volume_down(self): await self.client.volume_down()
 
     async def async_mute_volume(self, mute):
-        if mute:
-            await self.client.mute()
+        await self.client.set_muted(mute)
 
     async def async_set_volume_level(self, volume):
         await self.client.set_volume_level(volume)
 
     async def async_select_source(self, source):
         try:
-            package = {label: package for package, label in _app_names(self.client.hass.config.language).items()}.get(source)
+            package = getattr(self, "_app_sources", {}).get(source)
             if package:
                 await self.client.launch_app(package)
                 self._source = source

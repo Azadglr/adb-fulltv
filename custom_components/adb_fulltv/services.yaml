@@ -29,3 +29,14 @@ adb_set_volume_test:
           max: 1
           step: 0.01
           mode: slider
+
+screen_test:
+  name: Test TV screen capture
+  description: Check whether the configured TV returns a valid PNG without returning image data.
+  fields:
+    host:
+      name: IP address
+      description: Uses the configured TV when omitted.
+      required: false
+      selector:
+        text:

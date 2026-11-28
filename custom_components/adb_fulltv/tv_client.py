@@ -10,8 +10,12 @@ from typing import Any, Callable, Optional
 
 from androidtvremote2 import AndroidTVRemote
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from PIL import Image
+from io import BytesIO
 
 from .adb_lite import ADBLite
+from .cast_transport import CastTransport
 from .const import DOMAIN
 from .power_state import parse_android_tv_power_state
 
@@ -48,6 +52,13 @@ class ADBFullTVClient:
         self.remote = AndroidTVRemote(self.client_name, self.certfile, self.keyfile, self.host)
 
         self.available: bool | None = None
+        self.remote_available = False
+        self.adb_available = False
+        self._identity_loaded = False
+        self.manufacturer: str | None = None
+        self.model: str | None = None
+        self.sw_version: str | None = None
+        self.installed_apps: set[str] | None = None
         self.is_on: bool | None = None
         self._adb_is_on: bool | None = None
         self.current_app: str | None = None
@@ -68,12 +79,17 @@ class ADBFullTVClient:
         self._screenshot: bytes | None = None
         self._screenshot_at = 0.0
         self._adb_failures = 0
+        self._capture_lock = asyncio.Lock()
+        self._power_lock = asyncio.Lock()
+        self.screenshot_timestamp: datetime | None = None
+        self.screenshot_error: str | None = None
 
         self._listeners: set[Listener] = set()
         self._callbacks_registered = False
         self._connect_lock = asyncio.Lock()
         self._volume_lock = asyncio.Lock()
 
+        self.cast = CastTransport(hass, host)
         self.use_adb_volume = use_adb_volume
         self._adb: Optional[ADBLite] = None
         self._adb_dir = Path(self.hass.config.path(".storage")) / DOMAIN / "adb"
@@ -111,22 +127,44 @@ class ADBFullTVClient:
                     self._adb.refresh_volume_range(stream=self._ADB_STREAM)
                 )
 
-            if hasattr(self.remote, "async_generate_cert_if_missing"):
-                await _maybe_await(self.remote.async_generate_cert_if_missing())
-            await _maybe_await(self.remote.async_connect())
             if not self._callbacks_registered:
                 self._register_callbacks()
                 self._callbacks_registered = True
-            if hasattr(self.remote, "keep_reconnecting"):
-                if self._remote_reconnect_task is None or self._remote_reconnect_task.done():
-                    self._remote_reconnect_task = self.hass.async_create_background_task(
-                        _maybe_await(self.remote.keep_reconnecting()),
-                        "adb_fulltv_remote_reconnect",
-                        eager_start=True,
-                    )
-            await self.refresh_inputs()
+            if self._remote_reconnect_task is None or self._remote_reconnect_task.done():
+                self._remote_reconnect_task = self.hass.async_create_background_task(
+                    self._remote_connect_loop(), "adb_fulltv_remote_reconnect",
+                    eager_start=True,
+                )
+
+    async def _remote_connect_loop(self):
+        """Retry initial failures before enabling the library's reconnect loop."""
+        delay = 5
+        while True:
+            try:
+                if hasattr(self.remote, "async_generate_cert_if_missing"):
+                    await _maybe_await(self.remote.async_generate_cert_if_missing())
+                await asyncio.wait_for(_maybe_await(self.remote.async_connect()), timeout=15)
+                self.is_on = getattr(self.remote, "is_on", None)
+                self.current_app = getattr(self.remote, "current_app", None)
+                self.volume_info = getattr(self.remote, "volume_info", None)
+                self._on_available(True)
+                if hasattr(self.remote, "keep_reconnecting"):
+                    await _maybe_await(self.remote.keep_reconnecting())
+                await self.refresh_inputs()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._on_available(False)
+                try:
+                    await _maybe_await(self.remote.disconnect())
+                except Exception:
+                    _LOGGER.debug("Remote disconnect after connection failure", exc_info=True)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
 
     async def disconnect(self):
+        await self.cast.close()
         if self._telemetry_task:
             self._telemetry_task.cancel()
             self._telemetry_task = None
@@ -157,7 +195,10 @@ class ADBFullTVClient:
             self.remote.add_volume_info_updated_callback(self._on_volume_info)
 
     def _on_available(self, value: bool):
-        self.available = value
+        self.remote_available = value
+        self.available = self.remote_available or self.adb_available
+        if not value:
+            self.is_on = None
         self._notify()
 
     def _on_is_on(self, value: bool):
@@ -191,7 +232,7 @@ class ADBFullTVClient:
                 raise
             except Exception:
                 _LOGGER.debug("ADB media refresh failed", exc_info=True)
-            await asyncio.sleep(5)
+            await asyncio.sleep(30 if self.get_is_on_cached() is False else (15 if not self.adb_available else 5))
 
     @staticmethod
     def _metadata_value(text: str, key: str) -> str | None:
@@ -222,6 +263,7 @@ class ADBFullTVClient:
             )
         if screen_on is not None:
             self._adb_is_on = screen_on
+            self.adb_available = True
             self.available = True
 
         if screen_on is False:
@@ -254,7 +296,9 @@ class ADBFullTVClient:
         if dump is None:
             self._adb_failures += 1
             if self._adb_failures >= 3:
-                self.available = False
+                self.adb_available = False
+                self._adb_is_on = None
+                self.available = self.remote_available
             if (
                 previous_is_on != self.get_is_on_cached()
                 or previous_available != self.available
@@ -262,7 +306,10 @@ class ADBFullTVClient:
                 self._notify()
             return
         self._adb_failures = 0
+        self.adb_available = True
         self.available = True
+        if not self._identity_loaded:
+            await self._refresh_device_identity()
 
         focus = await self._adb.shell(
             "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"
@@ -344,17 +391,99 @@ class ADBFullTVClient:
         ):
             self._notify()
 
-    async def get_screenshot(self, max_age: float = 5.0) -> bytes | None:
-        now = asyncio.get_running_loop().time()
-        if self._screenshot and now - self._screenshot_at < max_age:
-            return self._screenshot
+    def device_info(self, entry):
+        """Stable device identifier with discovered information when available."""
+        name = entry.data.get("name", "ADB FullTV")
+        if name == "ADB FullTV" and self.manufacturer:
+            name = "TCL" if self.manufacturer.lower() == "tcl" else self.manufacturer
+        info = {"identifiers": {(DOMAIN, entry.data["host"])}, "name": name}
+        for field in ("manufacturer", "model", "sw_version"):
+            value = getattr(self, field, None)
+            if value:
+                info[field] = value
+        return info
+
+    async def _refresh_device_identity(self):
+        """Discover brand/model and launchable apps; keep existing entity identifiers."""
         if self._adb is None:
-            self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
-        image = await self._adb.screenshot()
-        if image and image.startswith(b"\x89PNG"):
-            self._screenshot = image
-            self._screenshot_at = now
-        return self._screenshot
+            return
+        from homeassistant.helpers import device_registry as dr
+
+        info = getattr(self.remote, "device_info", None) or {}
+        if not isinstance(info, dict):
+            info = {}
+        props = {}
+        for field, prop in (("manufacturer", "ro.product.manufacturer"),
+                            ("model", "ro.product.model"),
+                            ("sw_version", "ro.build.version.release")):
+            value = info.get(field) or await self._adb.shell("getprop " + prop)
+            if value and isinstance(value, str):
+                value = value.strip()
+                if value and len(value) <= 100 and "\n" not in value:
+                    props[field] = value
+        self.manufacturer = props.get("manufacturer")
+        self.model = props.get("model")
+        self.sw_version = props.get("sw_version")
+        apps = await self._adb.shell(
+            "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER"
+        )
+        if apps:
+            found = set(re.findall(r"(?m)^([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+\s*$", apps))
+            if found:
+                self.installed_apps = found
+        if not self.manufacturer:
+            return
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_device(identifiers={(DOMAIN, self.host)})
+        if not device:
+            return
+        updates = dict(props)
+        if device.name in (None, "ADB FullTV", self.client_name) and not device.name_by_user:
+            if self.client_name == "ADB FullTV":
+                updates["name"] = self.manufacturer.upper() if self.manufacturer.lower() == "tcl" else self.manufacturer
+        registry.async_update_device(device.id, **updates)
+        if self.client_name == "ADB FullTV":
+            for entry in self.hass.config_entries.async_entries(DOMAIN):
+                if entry.data.get("host") == self.host and entry.title == "ADB FullTV":
+                    self.hass.config_entries.async_update_entry(entry, title=updates.get("name", self.manufacturer))
+        self._identity_loaded = True
+        self._notify()
+
+    @staticmethod
+    def _validate_png(data: bytes) -> bool:
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False
+        try:
+            with Image.open(BytesIO(data)) as image:
+                image.verify()
+            return True
+        except (OSError, ValueError, SyntaxError):
+            return False
+
+    async def get_screenshot(self, max_age: float = 5.0) -> bytes | None:
+        async with self._capture_lock:
+            if self.get_is_on_cached() is False:
+                self._screenshot = None
+                self.screenshot_error = "screen_off"
+                return None
+            now = asyncio.get_running_loop().time()
+            if self._screenshot and now - self._screenshot_at < max_age:
+                return self._screenshot
+            if self._adb is None:
+                self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
+            image = await self._adb.screenshot()
+            if image and await self.hass.async_add_executor_job(self._validate_png, image):
+                self._screenshot = image
+                self._screenshot_at = asyncio.get_running_loop().time()
+                self.screenshot_timestamp = datetime.now(timezone.utc)
+                self.screenshot_error = None
+                return image
+            self._screenshot = None
+            self.screenshot_error = "capture_failed_or_invalid_png"
+            detail = getattr(self._adb, "last_error", None)
+            if detail:
+                self.screenshot_error += ": " + str(detail)[:200]
+            return None
 
     async def play_media(self, media_id: str):
         """Open a YouTube/video URL or Android package on the TV."""
@@ -416,21 +545,32 @@ class ADBFullTVClient:
     async def send_key(self, key: str, direction: str = "SHORT"):
         await _maybe_await(self.remote.send_key_command(key, direction))
 
+    async def _set_power(self, on: bool):
+        async with self._power_lock:
+            if self.get_is_on_cached() is on:
+                return
+            if self._adb is None:
+                self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
+            key = "WAKEUP" if on else "SLEEP"
+            result = await self._adb.shell("input keyevent " + ("224" if on else "223"))
+            if result is None:
+                await self.send_key(key)
+            self._adb_is_on = None
+
     async def power_on(self):
-        self._adb_is_on = None
-        await self.send_key("POWER")
+        await self._set_power(True)
 
     async def power_off(self):
-        """Power off through ADB first; some TCL Remote v2 builds ignore POWER."""
-        if self._adb is None:
-            self._adb = ADBLite(self._adb_dir, self.host, self._ADB_PORT)
-        result = await self._adb.shell("input keyevent 26")
-        if result is not None:
-            self.is_on = False
-            self._adb_is_on = False
-            self._notify()
-            return
-        await self.send_key("POWER")
+        await self._set_power(False)
+
+    async def set_muted(self, muted: bool):
+        async with self._volume_lock:
+            current = (self.volume_info or {}).get("muted")
+            if current is None:
+                raise HomeAssistantError("TV mute state is unknown")
+            if bool(current) != bool(muted):
+                await self.send_key("VOLUME_MUTE")
+
     async def up(self): await self.send_key("DPAD_UP")
     async def down(self): await self.send_key("DPAD_DOWN")
     async def left(self): await self.send_key("DPAD_LEFT")
@@ -481,7 +621,7 @@ class ADBFullTVClient:
         if target == cur:
             return
         key = "VOLUME_UP" if target > cur else "VOLUME_DOWN"
-        max_steps = min(120, abs(target - cur) + 10)
+        max_steps = min(120, abs(target - cur))
         deadline = asyncio.get_event_loop().time() + 2.0
         for _ in range(max_steps):
             if asyncio.get_event_loop().time() > deadline:

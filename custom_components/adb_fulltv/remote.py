@@ -24,7 +24,7 @@ class ADBFullTVRemote(RemoteEntity):
 
     @property
     def device_info(self):
-        return {"identifiers": {(DOMAIN, self.entry.data["host"])}, "name": self.entry.data.get("name", "ADB FullTV"), "manufacturer": "TCL / Google TV"}
+        return self.client.device_info(self.entry)
 
     async def async_added_to_hass(self):
         self._unsub = self.client.add_listener(self._on_client_update)
@@ -55,7 +55,13 @@ class ADBFullTVRemote(RemoteEntity):
             await self.client.power_off()
 
     async def async_toggle(self, **kwargs):
-        await self.client.power_on()
+        if self._is_on is None:
+            from homeassistant.exceptions import HomeAssistantError
+            raise HomeAssistantError("TV power state is unknown")
+        if self._is_on:
+            await self.client.power_off()
+        else:
+            await self.client.power_on()
 
     async def async_send_command(self, command, **kwargs):
         if not isinstance(command, list):

@@ -93,6 +93,25 @@ async def _async_register_services(hass: HomeAssistant):
             await adb.disconnect()
         return results
 
+    async def screen_test(call: ServiceCall):
+        """Check the actual capture path without returning or storing image data."""
+        requested_host = call.data.get("host")
+        results = {}
+        for client in hass.data.get(DOMAIN, {}).values():
+            host = getattr(client, "host", None)
+            if not host or (requested_host and requested_host != host):
+                continue
+            image = await client.get_screenshot(max_age=0)
+            results[host] = {
+                "screen_on": client.get_is_on_cached(),
+                "adb_available": client.adb_available,
+                "remote_available": client.remote_available,
+                "capture_ok": bool(image),
+                "png_bytes": len(image) if image else 0,
+                "last_error": client.screenshot_error,
+            }
+        return results
+
     async def adb_set_volume_test(call: ServiceCall):
         from .adb_lite import ADBLite
         requested_host = call.data.get("host")
@@ -115,5 +134,6 @@ async def _async_register_services(hass: HomeAssistant):
         return results
 
     hass.services.async_register(DOMAIN, "adb_test", adb_test, schema=vol.Schema({vol.Optional("host"): str}), supports_response=SupportsResponse.ONLY)
+    hass.services.async_register(DOMAIN, "screen_test", screen_test, schema=vol.Schema({vol.Optional("host"): str}), supports_response=SupportsResponse.ONLY)
     hass.services.async_register(DOMAIN, "adb_set_volume_test", adb_set_volume_test, schema=vol.Schema({vol.Optional("host"): str, vol.Optional("level", default=0.8): vol.Coerce(float)}), supports_response=SupportsResponse.ONLY)
     hass.data[DOMAIN]["_services_registered"] = True
