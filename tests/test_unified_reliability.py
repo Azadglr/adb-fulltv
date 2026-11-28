@@ -53,3 +53,45 @@ class TestReliability(IsolatedAsyncioTestCase):
                                  _screenshot=b"old", _adb=SimpleNamespace(screenshot=AsyncMock()))
         self.assertIsNone(await method("tv_client.py", "get_screenshot")(client))
         client._adb.screenshot.assert_not_awaited()
+
+
+    async def test_capture_falls_back_to_base64_shell(self):
+        import base64
+        import binascii
+        import logging
+        png = b"\x89PNG\r\n\x1a\n" + b"test"
+        device = SimpleNamespace(
+            exec_out=AsyncMock(return_value=b"unsupported"),
+            shell=AsyncMock(return_value=base64.b64encode(png)),
+        )
+        client = SimpleNamespace(
+            _lock=asyncio.Lock(), _dev=device,
+            _ensure_connected=AsyncMock(return_value=True),
+            disconnect=AsyncMock(), last_error=None,
+        )
+        capture = method("adb_lite.py", "screenshot", {
+            "base64": base64, "binascii": binascii, "_LOGGER": logging.getLogger(__name__),
+        })
+        self.assertEqual(await capture(client), png)
+        device.shell.assert_awaited_once()
+        self.assertEqual(device.shell.await_args.args[0], "screencap -p | base64")
+        self.assertIsNone(client.last_error)
+
+    async def test_capture_rejects_invalid_base64(self):
+        import base64
+        import binascii
+        import logging
+        device = SimpleNamespace(
+            exec_out=AsyncMock(return_value=b"unsupported"),
+            shell=AsyncMock(return_value=b"not a png!"),
+        )
+        client = SimpleNamespace(
+            _lock=asyncio.Lock(), _dev=device,
+            _ensure_connected=AsyncMock(return_value=True),
+            disconnect=AsyncMock(), last_error=None,
+        )
+        capture = method("adb_lite.py", "screenshot", {
+            "base64": base64, "binascii": binascii, "_LOGGER": logging.getLogger(__name__),
+        })
+        self.assertIsNone(await capture(client))
+        self.assertIn("base64", client.last_error)
