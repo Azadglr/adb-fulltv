@@ -30,11 +30,7 @@ class ADBFullTVNotify(NotifyEntity):
 
     @property
     def device_info(self):
-        return {
-            "identifiers": {(DOMAIN, self.entry.data["host"])},
-            "name": self.entry.data.get("name", "ADB FullTV"),
-            "manufacturer": "TCL / Google TV",
-        }
+        return self.client.device_info(self.entry)
 
     async def async_send_message(self, message: str, title: str | None = None) -> None:
         """Send a non-interactive overlay, not a system notification."""
