@@ -51,9 +51,27 @@ class ADBFullTVNotify(NotifyEntity):
     async def async_send_message(self, message: str, title: str | None = None) -> None:
         async with self._send_lock:
             try:
-                await self.hass.async_add_executor_job(
-                    partial(self._send_overlay, message, title)
-                )
+                from notifications_android_tv import Notifications
+                if hasattr(Notifications, "async_send"):
+                    from notifications_android_tv import NotificationParams
+                    if self._notifier is None:
+                        self._notifier = Notifications(self.client.host)
+                    params = NotificationParams.from_dict({
+                        "position": "top-right", "duration": 5,
+                        "fontsize": "medium", "color": "grey",
+                        "transparency": "25%", "interrupt": False,
+                    })
+                    await asyncio.wait_for(
+                        self._notifier.async_send(
+                            escape(str(message)).replace("\n", "<br>"),
+                            title=escape(str(title)) if title else None,
+                            params=params,
+                        ), timeout=12,
+                    )
+                else:
+                    await self.hass.async_add_executor_job(
+                        partial(self._send_overlay, message, title)
+                    )
             except Exception as err:
                 self._notifier = None
                 raise HomeAssistantError(
