@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
 import re
 from pathlib import Path
@@ -113,24 +115,44 @@ class ADBLite:
                 return None
 
     async def screenshot(self) -> bytes | None:
-        """Capture the current TV screen as PNG through ADB."""
+        """Capture PNG; use a text-safe fallback on incompatible exec transports."""
         async with self._lock:
             if not await self._ensure_connected() or self._dev is None:
                 return None
+            direct_error = "exec-out returned no PNG"
             try:
                 result = await self._dev.exec_out(
-                    "screencap -p",
-                    transport_timeout_s=15.0,
-                    read_timeout_s=15.0,
-                    timeout_s=30.0,
-                    decode=False,
+                    "screencap -p", transport_timeout_s=5.0,
+                    read_timeout_s=5.0, timeout_s=8.0, decode=False,
                 )
-                self.last_error = None
-                return bytes(result) if result else None
+                if isinstance(result, bytes) and result.startswith(b"\x89PNG\r\n\x1a\n"):
+                    self.last_error = None
+                    return result
             except Exception as err:
-                self.last_error = str(err)
+                direct_error = type(err).__name__
                 await self.disconnect()
+            if not await self._ensure_connected() or self._dev is None:
+                self.last_error = f"Screenshot exec-out: {direct_error}; reconnect failed: {self.last_error}"
                 return None
+            try:
+                result = await self._dev.shell(
+                    "screencap -p | base64", transport_timeout_s=5.0,
+                    read_timeout_s=5.0, timeout_s=8.0, decode=False,
+                )
+                if not isinstance(result, bytes):
+                    raise ValueError("empty or non-binary base64 response")
+                image = base64.b64decode(b"".join(result.split()), validate=True)
+                if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("base64 response is not PNG")
+                self.last_error = None
+                return image
+            except (ValueError, binascii.Error) as err:
+                self.last_error = f"Screenshot exec-out: {direct_error}; base64: {err}"
+            except Exception as err:
+                self.last_error = f"Screenshot exec-out: {direct_error}; base64: {type(err).__name__}"
+                await self.disconnect()
+            _LOGGER.warning("TV screenshot failed: %s", self.last_error)
+            return None
 
     async def refresh_volume_range(self, stream: int = 3) -> None:
         async with self._lock:
