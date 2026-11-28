@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
+from homeassistant.components import media_source
+from homeassistant.components.media_player import async_process_play_media_url
 import voluptuous as vol
 
 from homeassistant.components.media_player import MediaPlayerEntity
@@ -211,6 +214,18 @@ class ADBFullTVMediaPlayer(MediaPlayerEntity):
     async def async_media_next_track(self): await self.client.next_track()
     async def async_media_previous_track(self): await self.client.previous_track()
     async def async_play_media(self, media_type, media_id, **kwargs):
+        if media_source.is_media_source_id(media_id):
+            resolved = await media_source.async_resolve_media(self.hass, media_id, self.entity_id)
+            url = async_process_play_media_url(self.hass, resolved.url)
+            await self.client.cast.play(url, resolved.mime_type)
+            return
+        mime = str(media_type)
+        if media_id.startswith(("http://", "https://")):
+            if "/" not in mime:
+                mime = mimetypes.guess_type(media_id.split("?", 1)[0])[0] or ""
+            if mime.startswith(("video/", "audio/", "image/", "application/")):
+                await self.client.cast.play(media_id, mime)
+                return
         await self.client.play_media(media_id)
     async def async_volume_up(self): await self.client.volume_up()
     async def async_volume_down(self): await self.client.volume_down()
